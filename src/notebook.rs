@@ -258,14 +258,24 @@ fn split_on_hr(md: &str) -> Vec<String> {
 /// made no difference). Classifies lines the same way `v6::markdown`
 /// assigns `ParagraphStyle` (heading via `#`, bullet via `- `/`* ` at any
 /// indent — Bullet and Bullet2 share the same rmc height, so depth doesn't
-/// need distinguishing here). Character-wrapping (~50 chars/line) has no
-/// sourced value anywhere in rmscene/rmc/the Kaitai spec — still an
-/// unvalidated heuristic, not touched by this fix.
+/// need distinguishing here).
+///
+/// Character-wrapping had no sourced value anywhere in rmscene/rmc/the
+/// Kaitai spec, so it was calibrated empirically instead (2026-07-15): six
+/// known-length lines (40/60/80/100/150/200 chars) pushed to a real Paper
+/// Pro and the resulting visual-line counts read back. The wrap point is a
+/// proportional-font pixel-width thing, not a fixed character count (a run
+/// of narrow letters like I/J fit ~54 chars before wrapping; wider letters
+/// wrap around ~43-44), so no single constant is exact -- but 44 is the
+/// value that repeated most consistently across the sample (5 of 6 test
+/// lines wrapped their first line at 43-44 chars regardless of total
+/// length) and is a real measurement, unlike the previous 50-char guess.
 fn line_height_estimate(line: &str) -> f32 {
     const HEADING: f32 = 150.0; // ParagraphStyle::Heading
     const PLAIN: f32 = 70.0; // ParagraphStyle::Plain / Bold
     const BULLET: f32 = 35.0; // ParagraphStyle::Bullet / Bullet2 / Checkbox*
     const BLANK: f32 = 20.0; // no sourced value; unchanged pending evidence
+    const CHARS_PER_LINE: f32 = 44.0; // empirically measured, see doc comment above
 
     let t = line.trim();
     if t.is_empty() {
@@ -281,7 +291,7 @@ fn line_height_estimate(line: &str) -> f32 {
         PLAIN
     };
     let chars = t.chars().count();
-    let wrapped_lines = ((chars as f32 / 50.0).ceil()).max(1.0);
+    let wrapped_lines = ((chars as f32 / CHARS_PER_LINE).ceil()).max(1.0);
     wrapped_lines * per_line
 }
 
