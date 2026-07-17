@@ -261,21 +261,37 @@ fn split_on_hr(md: &str) -> Vec<String> {
 /// need distinguishing here).
 ///
 /// Character-wrapping had no sourced value anywhere in rmscene/rmc/the
-/// Kaitai spec, so it was calibrated empirically instead (2026-07-15): six
-/// known-length lines (40/60/80/100/150/200 chars) pushed to a real Paper
-/// Pro and the resulting visual-line counts read back. The wrap point is a
-/// proportional-font pixel-width thing, not a fixed character count (a run
-/// of narrow letters like I/J fit ~54 chars before wrapping; wider letters
-/// wrap around ~43-44), so no single constant is exact -- but 44 is the
-/// value that repeated most consistently across the sample (5 of 6 test
-/// lines wrapped their first line at 43-44 chars regardless of total
-/// length) and is a real measurement, unlike the previous 50-char guess.
+/// Kaitai spec. A calibration test (2026-07-15) pushed six known-length
+/// *short* lines (40/60/80/100/150/200 chars, none over 5 wrapped lines)
+/// and fit `ceil(chars/44)` exactly against the read-back visual-line
+/// counts. Switching to that 44 value was a regression when pushed on a
+/// real digest: this document's actual paragraphs run 200-320 chars (the
+/// Executive Summary, long schedule/calendar lines), and extrapolating the
+/// short-line fit to that length overshot real on-device wrapping enough
+/// to push every table image several sections past its correct position
+/// (confirmed 2026-07-17 by simulating this function against the exact
+/// pushed markdown and finding ~350 units of pure-CHARS_PER_LINE-caused
+/// drift before even the first table). The *prior* 50-chars-per-line guess
+/// had already been validated on a real full-length digest (Matthew called
+/// it "Definitely an improvement" on TEST v1) with only a small residual gap
+/// that turned out to be a separate bug (a redundant blank paragraph before
+/// the Goals table, fixed independently). Reverted to 50 pending a
+/// calibration test built from realistic paragraph-length strings, not
+/// short ones.
 fn line_height_estimate(line: &str) -> f32 {
     const HEADING: f32 = 150.0; // ParagraphStyle::Heading
     const PLAIN: f32 = 70.0; // ParagraphStyle::Plain / Bold
     const BULLET: f32 = 35.0; // ParagraphStyle::Bullet / Bullet2 / Checkbox*
-    const BLANK: f32 = 20.0; // no sourced value; unchanged pending evidence
-    const CHARS_PER_LINE: f32 = 44.0; // empirically measured, see doc comment above
+                              // `v6::markdown`'s own encoder drops every empty paragraph before
+                              // rendering (`paragraphs.retain(|p| !p.text.is_empty())` -- see the doc
+                              // comment on `strip_table_lines_with_heights` below, which already
+                              // relies on this same fact to justify using non-empty placeholder
+                              // paragraphs instead of literal blank lines). A blank *source* line
+                              // therefore costs zero real height on-device. This constant used to be
+                              // a placeholder 20.0 ("no sourced value") despite the real answer
+                              // already being established elsewhere in this file -- fixed 2026-07-17.
+    const BLANK: f32 = 0.0;
+    const CHARS_PER_LINE: f32 = 50.0; // reverted from 44 -- see doc comment above
 
     let t = line.trim();
     if t.is_empty() {
@@ -918,8 +934,12 @@ mod tests {
         assert_eq!(line_height_estimate("Plain paragraph text"), 70.0);
         assert_eq!(line_height_estimate("- Top-level bullet"), 35.0);
         assert_eq!(line_height_estimate("  - Nested bullet"), 35.0);
-        assert_eq!(line_height_estimate(""), 20.0);
-        assert_eq!(line_height_estimate("   "), 20.0);
+        // Blank lines cost 0, not a placeholder guess: `v6::markdown` drops
+        // every empty paragraph before rendering (see the doc comment on
+        // `line_height_estimate` and on `strip_table_lines_with_heights`),
+        // so a blank source line never becomes real on-device height.
+        assert_eq!(line_height_estimate(""), 0.0);
+        assert_eq!(line_height_estimate("   "), 0.0);
     }
 
     #[test]
