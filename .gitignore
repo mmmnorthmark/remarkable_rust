@@ -13,3 +13,6 @@ Cargo.lock.bak
 
 # Cloned third-party repos pulled into tools/ for protocol study
 tools/v6-ref/
+
+# Local git worktrees
+/.worktrees/
