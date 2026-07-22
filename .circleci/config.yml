@@ -29,16 +29,19 @@ executors:
     resource_class: large
 
 commands:
-  update_rust:
-    description: "Bring the rustup-managed stable toolchain up to date."
+  ensure_rust:
+    description: "Pin the rustup-managed toolchain to a verified release."
     steps:
       - run:
-          name: rustup update stable
-          command: |
-            set -eu
-            rustup update stable
-            rustup default stable
-            rustc --version
+          name: ensure pinned rust toolchain
+          command: ./scripts/ci-bootstrap.sh ensure-rust
+
+  isolate_build_credentials:
+    description: "Keep release credentials out of compile jobs."
+    steps:
+      - run:
+          name: isolate build from release credentials
+          command: ./scripts/ci-bootstrap.sh isolate-release-credentials
 
   cargo_cache_restore:
     description: "Restore cargo registry + build cache, keyed on Cargo.lock."
@@ -119,7 +122,7 @@ jobs:
     executor: rust-linux
     steps:
       - checkout
-      - update_rust
+      - ensure_rust
       - run:
           name: rustfmt --check
           command: |
@@ -130,7 +133,7 @@ jobs:
     executor: rust-linux
     steps:
       - checkout
-      - update_rust
+      - ensure_rust
       - cargo_cache_restore
       - run:
           name: clippy
@@ -143,7 +146,7 @@ jobs:
     executor: rust-linux
     steps:
       - checkout
-      - update_rust
+      - ensure_rust
       - cargo_cache_restore
       - run:
           name: cargo test
@@ -157,11 +160,12 @@ jobs:
     executor: rust-mac
     steps:
       - checkout
+      - isolate_build_credentials
       - run:
-          name: install rust
+          name: install rust (checksum-verified)
           command: |
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --default-toolchain stable --profile minimal
+            set -eu
+            ./scripts/ci-bootstrap.sh install-rustup
             echo 'source $HOME/.cargo/env' >> "$BASH_ENV"
       - install_rust_target: { target: aarch64-apple-darwin }
       - install_rust_target: { target: x86_64-apple-darwin }
@@ -179,7 +183,8 @@ jobs:
     executor: rust-linux
     steps:
       - checkout
-      - update_rust
+      - isolate_build_credentials
+      - ensure_rust
       - run:
           name: install zip (for windows archives)
           command: |
@@ -190,14 +195,11 @@ jobs:
       # zig + cargo-zigbuild let us cross-compile aarch64-linux and
       # windows-gnu from x86_64 Linux without separate runners.
       - run:
-          name: install zig + cargo-zigbuild
+          name: install zig + cargo-zigbuild (checksum-verified)
           command: |
             set -eu
-            ZIG_VERSION=0.13.0
-            curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" \
-              | tar -xJ -C "$HOME"
-            echo "export PATH=\"$HOME/zig-linux-x86_64-${ZIG_VERSION}:\$PATH\"" >> "$BASH_ENV"
-            cargo install --locked cargo-zigbuild
+            ./scripts/ci-bootstrap.sh install-zig
+            ./scripts/ci-bootstrap.sh install-cargo-zigbuild
       - install_rust_target: { target: x86_64-unknown-linux-gnu }
       - install_rust_target: { target: aarch64-unknown-linux-gnu }
       - install_rust_target: { target: x86_64-pc-windows-gnu }
