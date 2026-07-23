@@ -122,6 +122,23 @@ pub enum Command {
         folders: bool,
     },
 
+    /// Download a native notebook's raw page `.rm` files — the same
+    /// on-device content, including any handwritten annotation strokes.
+    ///
+    /// Only works for native notebooks (the kind `rr push` creates), not
+    /// PDF/EPUB imports -- those store pages differently. `rr` never
+    /// decodes stroke data itself; pipe the output through an external
+    /// renderer, e.g. `pip install rmc && rmc -t pdf <page>.rm`.
+    Pull {
+        /// Document id (from `rr ls`).
+        doc_id: String,
+
+        /// Directory to write the downloaded `.rm` files into. Created if
+        /// missing. Default: current directory.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
     /// Create a folder at root (or under --parent).
     Mkdir {
         name: String,
@@ -242,6 +259,7 @@ async fn dispatch(command: Command) -> Result<()> {
             background,
         } => handle_connect_push(file, title, folder, dir, format, background).await,
         Command::Ls { folders } => handle_ls(folders).await,
+        Command::Pull { doc_id, output } => handle_pull(doc_id, output).await,
         Command::Mkdir { name, parent } => handle_mkdir(name, parent).await,
         Command::Rm { id } => handle_rm(id).await,
         Command::Status => handle_status().await,
@@ -681,6 +699,40 @@ async fn handle_ls(folders_only: bool) -> Result<()> {
     }
     println!();
     println!("Total: {} items", docs.len());
+    Ok(())
+}
+
+async fn handle_pull(doc_id: String, output: Option<PathBuf>) -> Result<()> {
+    let out_dir = output.unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&out_dir)
+        .with_context(|| format!("create output dir {}", out_dir.display()))?;
+
+    let token = ensure_fresh_token().await?;
+    let client = crate::sync_v3::SyncClient::new(token).context("build sync client")?;
+    println!("Fetching pages for doc {doc_id}...");
+    let pages = client.download_pages(&doc_id).await.map_err(map_rr_err)?;
+
+    let mut written = Vec::with_capacity(pages.len());
+    for (cloud_name, bytes) in &pages {
+        // cloud_name is `<doc_id>/<page_uuid>.rm` -- keep just the page's
+        // own filename on disk, not the doc-id-prefixed path.
+        let file_name = cloud_name.rsplit('/').next().unwrap_or(cloud_name.as_str());
+        let path = out_dir.join(file_name);
+        std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
+        written.push(path);
+    }
+
+    println!("{} Downloaded {} page(s):", "✓".green(), written.len());
+    for p in &written {
+        println!("  {}", p.display());
+    }
+    println!(
+        "\nRender with e.g.: pip install rmc && rmc -t pdf {}",
+        written
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<page>.rm".into())
+    );
     Ok(())
 }
 

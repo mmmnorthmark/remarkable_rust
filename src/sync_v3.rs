@@ -221,6 +221,53 @@ impl SyncClient {
         Ok(out)
     }
 
+    /// Fetch a document's raw page `.rm` files by document id — the same
+    /// content the device itself synced, including any handwritten
+    /// annotation strokes (the cloud's `getPdf`-equivalent for a *native*
+    /// document, unlike a PDF import, only ever serves the raw unmarked
+    /// upload — see the `rmapi-js` reference client, which docs its own
+    /// `getPdf` as returning "the raw input pdf, not the rendered pdf with
+    /// any markup". A native notebook's `.rm` pages don't have that
+    /// distinction: on-device ink IS the page content, synced as-is, so
+    /// this genuinely returns whatever Matthew last wrote).
+    ///
+    /// Returns `(cloud_name, bytes)` pairs, one per page, in the order the
+    /// doc-index lists them (not necessarily page order — sort by name if
+    /// that matters to the caller). `rr`'s own encoder never decodes
+    /// stroke data, so use an external renderer (e.g. `rmc`,
+    /// `pip install rmc`, `rmc -t pdf page.rm`) to turn these into
+    /// something readable.
+    pub async fn download_pages(&self, doc_id: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        let root = self.load_root().await?;
+        let entry = root
+            .entries
+            .iter()
+            .find(|e| e.id == doc_id)
+            .ok_or_else(|| Error::InvalidResponse(format!("no document with id {doc_id}")))?;
+
+        let doc_index_body = self
+            .get_blob(&entry.hash, &format!("{doc_id}.docSchema"))
+            .await?;
+        let (_schema, doc_entries) = parse_index(&doc_index_body)?;
+
+        let page_entries: Vec<&IndexEntry> = doc_entries
+            .iter()
+            .filter(|e| e.id.ends_with(".rm"))
+            .collect();
+        if page_entries.is_empty() {
+            return Err(Error::InvalidResponse(format!(
+                "doc {doc_id} has no .rm page files (is it a PDF/EPUB import rather than a native notebook?)"
+            )));
+        }
+
+        let mut out = Vec::with_capacity(page_entries.len());
+        for e in page_entries {
+            let bytes = self.get_blob(&e.hash, &e.id).await?;
+            out.push((e.id.clone(), bytes));
+        }
+        Ok(out)
+    }
+
     /// For one root entry: GET its `.docSchema` index, find the entry whose
     /// `id` ends in `.metadata`, GET that blob, parse out visible name,
     /// type, and parent.
