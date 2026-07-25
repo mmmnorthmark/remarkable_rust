@@ -35,10 +35,12 @@
 //! We always honour the schema the server is currently using.
 
 use base64::Engine;
+use chrono::Utc;
 use futures::stream::{self, StreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::notebook::Bundle;
@@ -458,13 +460,109 @@ impl SyncClient {
     /// Atomically attaches it to the root index via optimistic-concurrency
     /// retries.
     pub async fn upload_bundle(&self, bundle: &Bundle) -> Result<UploadResult> {
-        // 1. Snapshot files we need to push.
         let doc_uuid = bundle.doc_uuid.to_string();
         let files = bundle_files(bundle);
+        self.upload_files(&doc_uuid, &files).await
+    }
 
-        // 2. PUT every blob with its rm-filename.
+    /// Upload a raw PDF as its own document (not converted to a native
+    /// notebook) — the same document type reMarkable's own "Import" flow
+    /// produces. Uses the identical open sync/v3 protocol `upload_bundle`
+    /// does, not the Connect-gated `/doc/v2/files` REST endpoint (see
+    /// `handle_ls`'s doc comment on why that endpoint 401s for non-Connect
+    /// accounts).
+    ///
+    /// `.content` shape confirmed against `rmapi-js`'s `#putFile` (the
+    /// reference client's shared epub/pdf upload path, MIT-licensed,
+    /// https://github.com/erikbrinkman/rmapi-js) — the only place this
+    /// project has found the PDF `.content` schema documented, since
+    /// neither `rmscene` nor `rmc` cover the PDF/EPUB document type at
+    /// all (they're native-notebook-only). Two fields look wrong but
+    /// aren't: `pageCount`/`originalPageCount` are hardcoded to `1` and
+    /// `pages` holds exactly one UUID regardless of the PDF's real page
+    /// count — rmapi-js's own comment says this is deliberate ("for some
+    /// reason we need to 'fake' the number of pages at 1"), presumably
+    /// because the device recomputes real pagination from the PDF itself
+    /// on first open and these fields are just an initial placeholder.
+    pub async fn upload_pdf(
+        &self,
+        title: &str,
+        pdf_bytes: Vec<u8>,
+        parent: Option<&str>,
+    ) -> Result<UploadResult> {
+        let doc_uuid = Uuid::new_v4().to_string();
+        let page_uuid = Uuid::new_v4().to_string();
+        let now_ms = Utc::now().timestamp_millis().to_string();
+
+        let metadata = serde_json::json!({
+            "type": "DocumentType",
+            "visibleName": title,
+            "parent": parent.unwrap_or(""),
+            "deleted": false,
+            "metadatamodified": false,
+            "modified": false,
+            "pinned": false,
+            "synced": false,
+            "version": 1,
+            "lastModified": now_ms,
+            "lastOpened": "0",
+            "lastOpenedPage": 0,
+        });
+        let content = serde_json::json!({
+            "coverPageNumber": -1,
+            "documentMetadata": {},
+            "extraMetadata": {},
+            "lineHeight": -1,
+            "margins": 125,
+            "orientation": "portrait",
+            "fileType": "pdf",
+            "formatVersion": 1,
+            "tags": [],
+            "fontName": "",
+            "textAlignment": "justify",
+            "textScale": 1,
+            "zoomMode": "bestFit",
+            // Deliberately 1, not the PDF's real page count -- see doc
+            // comment above.
+            "originalPageCount": 1,
+            "pageCount": 1,
+            "pageTags": [],
+            "pages": [page_uuid],
+            "redirectionPageMap": [0],
+            "sizeInBytes": pdf_bytes.len().to_string(),
+        });
+
+        let files = vec![
+            CloudFile {
+                cloud_name: format!("{doc_uuid}.metadata"),
+                bytes: serde_json::to_vec(&metadata)
+                    .map_err(|e| Error::Other(format!("serialize .metadata: {e}")))?,
+            },
+            CloudFile {
+                cloud_name: format!("{doc_uuid}.content"),
+                bytes: serde_json::to_vec(&content)
+                    .map_err(|e| Error::Other(format!("serialize .content: {e}")))?,
+            },
+            CloudFile {
+                cloud_name: format!("{doc_uuid}.pagedata"),
+                bytes: b"\n".to_vec(),
+            },
+            CloudFile {
+                cloud_name: format!("{doc_uuid}.pdf"),
+                bytes: pdf_bytes,
+            },
+        ];
+
+        self.upload_files(&doc_uuid, &files).await
+    }
+
+    /// Shared upload path for [`upload_bundle`](Self::upload_bundle) and
+    /// [`upload_pdf`](Self::upload_pdf): PUT every file blob, build the
+    /// doc-index, and register it in the root index with retry-on-race.
+    async fn upload_files(&self, doc_uuid: &str, files: &[CloudFile]) -> Result<UploadResult> {
+        // 1. PUT every blob with its rm-filename.
         let mut doc_entries: Vec<IndexEntry> = Vec::with_capacity(files.len());
-        for f in &files {
+        for f in files {
             let hash = sha256_hex(&f.bytes);
             self.put_blob(&hash, &f.bytes, &f.cloud_name).await?;
             doc_entries.push(IndexEntry {
@@ -475,13 +573,13 @@ impl SyncClient {
             });
         }
 
-        // 3. Up to a few retries on the root-generation race.
+        // 2. Up to a few retries on the root-generation race.
         const MAX_ATTEMPTS: usize = 3;
         for attempt in 0..MAX_ATTEMPTS {
             let root = self.load_root().await?;
 
             // Build the doc-index for our doc and PUT it.
-            let doc_body = serialize_index(root.schema, &doc_uuid, &doc_entries, false);
+            let doc_body = serialize_index(root.schema, doc_uuid, &doc_entries, false);
             let doc_index_hash = hash_index(root.schema, &doc_entries, &doc_body)?;
             self.put_blob(&doc_index_hash, &doc_body, &format!("{doc_uuid}.docSchema"))
                 .await?;
@@ -490,7 +588,7 @@ impl SyncClient {
             let total_size: u64 = doc_entries.iter().map(|e| e.size).sum();
             let new_entry = IndexEntry {
                 hash: doc_index_hash.clone(),
-                id: doc_uuid.clone(),
+                id: doc_uuid.to_string(),
                 subfiles: doc_entries.len() as u32,
                 size: total_size,
             };
@@ -506,7 +604,7 @@ impl SyncClient {
             match self.update_root(&new_root_hash, root.generation).await? {
                 UpdateRootOutcome::Updated { new_generation } => {
                     return Ok(UploadResult {
-                        doc_id: doc_uuid,
+                        doc_id: doc_uuid.to_string(),
                         doc_index_hash,
                         new_root_hash,
                         new_generation,

@@ -83,6 +83,24 @@ pub enum Command {
         rm: Option<PathBuf>,
     },
 
+    /// Push a raw PDF file as its own document — not converted to a
+    /// native notebook, the same document type reMarkable's own "Import"
+    /// produces. Uses the open sync/v3 protocol, same as `push`; works on
+    /// any reMarkable account, Connect not required.
+    PushPdf {
+        /// Path to a PDF file.
+        file: PathBuf,
+
+        /// Override the document title (otherwise inferred from filename).
+        #[arg(short, long)]
+        title: Option<String>,
+
+        /// Parent folder UUID; the document lands inside that folder
+        /// instead of at root. Get folder ids from `rr ls --folders`.
+        #[arg(short, long, value_name = "FOLDER_UUID")]
+        parent: Option<String>,
+    },
+
     /// (hidden) Legacy upload path that builds an EPUB locally and asks
     /// the reMarkable cloud to convert it to a native notebook. Kept for
     /// fallback only — the default `push` produces the same result
@@ -233,6 +251,11 @@ async fn dispatch(command: Command) -> Result<()> {
             parent,
             rm,
         } => handle_push(file, title, device, parent, rm).await,
+        Command::PushPdf {
+            file,
+            title,
+            parent,
+        } => handle_push_pdf(file, title, parent).await,
         Command::ConnectPush {
             file,
             title,
@@ -352,6 +375,69 @@ async fn handle_push(
         .upload_bundle(&bundle)
         .await
         .context("upload bundle")?;
+    println!(
+        "{} doc {} (root gen {})",
+        "✓".green(),
+        result.doc_id,
+        result.new_generation
+    );
+    Ok(())
+}
+
+async fn handle_push_pdf(
+    file: PathBuf,
+    custom_title: Option<String>,
+    parent: Option<String>,
+) -> Result<()> {
+    let parent = match parent.as_deref().map(str::trim) {
+        Some(p) => {
+            uuid::Uuid::parse_str(p).map_err(|_| {
+                anyhow::anyhow!(
+                    "--parent '{p}' is not a folder UUID; run `rr ls --folders` to find folder ids"
+                )
+            })?;
+            Some(p.to_owned())
+        }
+        None => None,
+    };
+
+    let mut cfg = Config::load()?;
+    if !cfg.is_authenticated() {
+        bail!("not authenticated; run `rr auth` first");
+    }
+    if cfg.token_expired() && !cfg.refresh_token().await? {
+        bail!("token refresh failed; run `rr auth` to re-pair");
+    }
+    let token = cfg
+        .get_token()
+        .context("missing token after refresh")?
+        .to_owned();
+
+    let pdf_bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
+    if !pdf_bytes.starts_with(b"%PDF-") {
+        bail!(
+            "{} doesn't look like a PDF (missing %PDF- header)",
+            file.display()
+        );
+    }
+
+    let title = custom_title
+        .or_else(|| file.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+        .unwrap_or_else(|| "Untitled".into());
+
+    println!(
+        "Uploading '{}' ({} bytes) via cloud sync v3...",
+        title,
+        pdf_bytes.len()
+    );
+    if let Some(p) = &parent {
+        println!("  parent folder: {p}");
+    }
+    let client = crate::sync_v3::SyncClient::new(token).context("build sync client")?;
+    let result = client
+        .upload_pdf(&title, pdf_bytes, parent.as_deref())
+        .await
+        .context("upload pdf")?;
     println!(
         "{} doc {} (root gen {})",
         "✓".green(),
