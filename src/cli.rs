@@ -140,13 +140,20 @@ pub enum Command {
         folders: bool,
     },
 
-    /// Download a native notebook's raw page `.rm` files — the same
-    /// on-device content, including any handwritten annotation strokes.
+    /// Download a document's raw page `.rm` files — the same on-device
+    /// content, including any handwritten annotation strokes.
     ///
-    /// Only works for native notebooks (the kind `rr push` creates), not
-    /// PDF/EPUB imports -- those store pages differently. `rr` never
-    /// decodes stroke data itself; pipe the output through an external
-    /// renderer, e.g. `pip install rmc && rmc -t pdf <page>.rm`.
+    /// Works for native notebooks (the kind `rr push` creates) AND for
+    /// PDF/EPUB imports (the kind `rr push-pdf` creates) once at least one
+    /// page has been annotated -- reMarkable stores handwritten ink as a
+    /// per-page `.rm` file layered over the original PDF/EPUB content,
+    /// discoverable the same way as a native notebook's pages. A freshly
+    /// pushed, never-annotated PDF has no `.rm` files yet -- that's the one
+    /// case this returns nothing for, not PDF/EPUB imports categorically
+    /// (confirmed 2026-07-27 against a real annotated push-pdf document,
+    /// correcting an earlier assumption based only on an unannotated one).
+    /// `rr` never decodes stroke data itself; pipe the output through an
+    /// external renderer, e.g. `pip install rmc && rmc -t pdf <page>.rm`.
     Pull {
         /// Document id (from `rr ls`).
         doc_id: String,

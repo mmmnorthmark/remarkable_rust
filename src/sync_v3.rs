@@ -258,7 +258,7 @@ impl SyncClient {
             .collect();
         if page_entries.is_empty() {
             return Err(Error::InvalidResponse(format!(
-                "doc {doc_id} has no .rm page files (is it a PDF/EPUB import rather than a native notebook?)"
+                "doc {doc_id} has no .rm page files yet -- either a native notebook with no pages, or a PDF/EPUB import that hasn't been annotated on-device yet (annotating a PDF import creates per-page .rm files too, same as a notebook)"
             )));
         }
 
