@@ -806,11 +806,14 @@ async fn handle_pull(doc_id: String, output: Option<PathBuf>) -> Result<()> {
     let pages = client.download_pages(&doc_id).await.map_err(map_rr_err)?;
 
     let mut written = Vec::with_capacity(pages.len());
-    for (cloud_name, bytes) in &pages {
+    for (idx, (cloud_name, bytes)) in pages.iter().enumerate() {
         // cloud_name is `<doc_id>/<page_uuid>.rm` -- keep just the page's
-        // own filename on disk, not the doc-id-prefixed path.
+        // own filename on disk, not the doc-id-prefixed path. Prefix with
+        // a 1-based reading-order index (download_pages sorts by the
+        // doc's .content page list when it can) so the on-disk order is
+        // visible without re-deriving it.
         let file_name = cloud_name.rsplit('/').next().unwrap_or(cloud_name.as_str());
-        let path = out_dir.join(file_name);
+        let path = out_dir.join(format!("page-{:02}-{file_name}", idx + 1));
         std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
         written.push(path);
     }

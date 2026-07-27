@@ -233,12 +233,17 @@ impl SyncClient {
     /// distinction: on-device ink IS the page content, synced as-is, so
     /// this genuinely returns whatever Matthew last wrote).
     ///
-    /// Returns `(cloud_name, bytes)` pairs, one per page, in the order the
-    /// doc-index lists them (not necessarily page order — sort by name if
-    /// that matters to the caller). `rr`'s own encoder never decodes
-    /// stroke data, so use an external renderer (e.g. `rmc`,
-    /// `pip install rmc`, `rmc -t pdf page.rm`) to turn these into
-    /// something readable.
+    /// Returns `(cloud_name, bytes)` pairs, one per page, in reading order
+    /// when the doc's `.content` file has a `pages` array to sort by
+    /// (reMarkable rewrites `.content` with the real per-page uuids once a
+    /// document has been opened/annotated on-device, even for a PDF import
+    /// pushed with a single placeholder page — see `upload_pdf`'s doc
+    /// comment). Falls back to doc-index order if `.content` is missing,
+    /// unparseable, or its `pages` list doesn't cover every `.rm` entry —
+    /// better a possibly-unordered result than a failed pull. `rr`'s own
+    /// encoder never decodes stroke data, so use an external renderer
+    /// (e.g. `rmc`, `pip install rmc`, `rmc -t pdf page.rm`) to turn these
+    /// into something readable.
     pub async fn download_pages(&self, doc_id: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let root = self.load_root().await?;
         let entry = root
@@ -252,7 +257,7 @@ impl SyncClient {
             .await?;
         let (_schema, doc_entries) = parse_index(&doc_index_body)?;
 
-        let page_entries: Vec<&IndexEntry> = doc_entries
+        let mut page_entries: Vec<&IndexEntry> = doc_entries
             .iter()
             .filter(|e| e.id.ends_with(".rm"))
             .collect();
@@ -260,6 +265,14 @@ impl SyncClient {
             return Err(Error::InvalidResponse(format!(
                 "doc {doc_id} has no .rm page files yet -- either a native notebook with no pages, or a PDF/EPUB import that hasn't been annotated on-device yet (annotating a PDF import creates per-page .rm files too, same as a notebook)"
             )));
+        }
+
+        if let Some(content_entry) = doc_entries.iter().find(|e| e.id.ends_with(".content")) {
+            if let Ok(content_bytes) = self.get_blob(&content_entry.hash, &content_entry.id).await {
+                if let Ok(content) = serde_json::from_slice::<ContentBlob>(&content_bytes) {
+                    sort_rm_ids_by_content_pages(&mut page_entries, &content.pages);
+                }
+            }
         }
 
         let mut out = Vec::with_capacity(page_entries.len());
@@ -740,6 +753,29 @@ struct DocMetaBlob {
     deleted: Option<bool>,
 }
 
+/// Minimal view of a `.content` blob — only `pages`, the reading-order list
+/// of page uuids, which `download_pages` uses to sort `.rm` files.
+#[derive(Debug, Deserialize)]
+struct ContentBlob {
+    #[serde(default)]
+    pages: Vec<String>,
+}
+
+/// Sort `.rm` index entries into the reading order given by a `.content`
+/// blob's `pages` list (page uuids, no extension). Leaves `entries`
+/// untouched if any entry's uuid is missing from `pages` — a partial
+/// mapping is more likely a stale/mismatched `.content` than a real
+/// ordering, and doc-index order is a safer fallback than a wrong sort.
+fn sort_rm_ids_by_content_pages(entries: &mut [&IndexEntry], pages: &[String]) {
+    let rank = |id: &str| -> Option<usize> {
+        let uuid = id.strip_suffix(".rm")?;
+        pages.iter().position(|p| p == uuid)
+    };
+    if entries.iter().all(|e| rank(&e.id).is_some()) {
+        entries.sort_by_key(|e| rank(&e.id));
+    }
+}
+
 /// Summary returned by [`SyncClient::upload_bundle`].
 #[derive(Debug, Clone)]
 pub struct UploadResult {
@@ -948,6 +984,43 @@ mod tests {
         let (schema, entries) = parse_index(body).unwrap();
         assert_eq!(schema, Schema::V3);
         assert_eq!(entries.len(), 2);
+    }
+
+    fn rm_entry(uuid: &str) -> IndexEntry {
+        IndexEntry {
+            hash: "h".into(),
+            id: format!("{uuid}.rm"),
+            subfiles: 0,
+            size: 0,
+        }
+    }
+
+    #[test]
+    fn sorts_pages_into_content_reading_order() {
+        let page_c = rm_entry("c");
+        let page_a = rm_entry("a");
+        let page_b = rm_entry("b");
+        let mut entries = vec![&page_c, &page_a, &page_b];
+        let pages = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        sort_rm_ids_by_content_pages(&mut entries, &pages);
+        assert_eq!(
+            entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["a.rm", "b.rm", "c.rm"]
+        );
+    }
+
+    #[test]
+    fn leaves_order_unchanged_when_a_page_is_missing_from_content() {
+        let page_a = rm_entry("a");
+        let page_b = rm_entry("b");
+        let mut entries = vec![&page_b, &page_a];
+        // "b" isn't listed -- a partial/stale mapping, not a real order.
+        let pages = vec!["a".to_string()];
+        sort_rm_ids_by_content_pages(&mut entries, &pages);
+        assert_eq!(
+            entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["b.rm", "a.rm"]
+        );
     }
 
     #[test]
