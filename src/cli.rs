@@ -164,6 +164,21 @@ pub enum Command {
         output: Option<PathBuf>,
     },
 
+    /// Download a document's original imported source file — the raw
+    /// `.pdf` or `.epub` exactly as uploaded, whether or not it has ever
+    /// been annotated. Complements `pull` (which fetches the `.rm`
+    /// annotation layers): a PDF/EPUB import has both, a native notebook
+    /// has only `.rm` pages and yields nothing here.
+    Download {
+        /// Document id (from `rr ls`).
+        doc_id: String,
+
+        /// Directory to write the source file(s) into. Created if missing.
+        /// Default: current directory.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
     /// Create a folder at root (or under --parent).
     Mkdir {
         name: String,
@@ -290,6 +305,7 @@ async fn dispatch(command: Command) -> Result<()> {
         } => handle_connect_push(file, title, folder, dir, format, background).await,
         Command::Ls { folders } => handle_ls(folders).await,
         Command::Pull { doc_id, output } => handle_pull(doc_id, output).await,
+        Command::Download { doc_id, output } => handle_download(doc_id, output).await,
         Command::Mkdir { name, parent } => handle_mkdir(name, parent).await,
         Command::Rm { id } => handle_rm(id).await,
         Command::Status => handle_status().await,
@@ -829,6 +845,48 @@ async fn handle_pull(doc_id: String, output: Option<PathBuf>) -> Result<()> {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "<page>.rm".into())
     );
+    Ok(())
+}
+
+async fn handle_download(doc_id: String, output: Option<PathBuf>) -> Result<()> {
+    let out_dir = output.unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&out_dir)
+        .with_context(|| format!("create output dir {}", out_dir.display()))?;
+
+    let token = ensure_fresh_token().await?;
+    let client = crate::sync_v3::SyncClient::new(token).context("build sync client")?;
+    println!("Fetching original source file(s) for doc {doc_id}...");
+    let files = client
+        .download_source_files(&doc_id)
+        .await
+        .map_err(map_rr_err)?;
+
+    if files.is_empty() {
+        println!(
+            "{} No original source file — this is a native notebook (use `rr pull` for its .rm pages).",
+            "•".yellow()
+        );
+        return Ok(());
+    }
+
+    let mut written = Vec::with_capacity(files.len());
+    for (cloud_name, bytes) in &files {
+        // cloud_name is `<doc_id>.pdf` / `<doc_id>.epub`; keep just the
+        // extension-bearing basename on disk.
+        let file_name = cloud_name.rsplit('/').next().unwrap_or(cloud_name.as_str());
+        let path = out_dir.join(file_name);
+        std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
+        written.push(path);
+    }
+
+    println!(
+        "{} Downloaded {} source file(s):",
+        "✓".green(),
+        written.len()
+    );
+    for p in &written {
+        println!("  {}", p.display());
+    }
     Ok(())
 }
 
