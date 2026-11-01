@@ -616,6 +616,17 @@ impl SyncClient {
         self.upload_files(&doc_uuid, &files).await
     }
 
+    /// Upload a document already laid out in the cloud's raw file shape —
+    /// `<doc>.metadata`, `<doc>.content`, optional `<doc>.pagedata` /
+    /// `<doc>.pdf` / `<doc>.epub`, and `<doc>/<page>.rm` pages — exactly as
+    /// it sits in `dir`. Used to restore backed-up documents (including
+    /// folders, which are just a `CollectionType` `.metadata` + `.content`)
+    /// byte-for-byte. See [`collect_raw_dir`] for the layout rules.
+    pub async fn upload_raw_dir(&self, dir: &std::path::Path) -> Result<UploadResult> {
+        let (doc_uuid, files) = collect_raw_dir(dir)?;
+        self.upload_files(&doc_uuid, &files).await
+    }
+
     /// Shared upload path for [`upload_bundle`](Self::upload_bundle) and
     /// [`upload_pdf`](Self::upload_pdf): PUT every file blob, build the
     /// doc-index, and register it in the root index with retry-on-race.
@@ -788,9 +799,85 @@ pub struct UploadResult {
 /// One file the cloud needs: bytes plus the friendly filename the server
 /// stamps the blob with via `rm-filename` and the doc index references it
 /// by.
-struct CloudFile {
-    cloud_name: String,
-    bytes: Vec<u8>,
+pub struct CloudFile {
+    pub cloud_name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Read a raw document directory into the per-file list the cloud expects.
+///
+/// Invariants: `dir` holds exactly one top-level `<uuid>.metadata`; every
+/// other file is either a top-level `<uuid>.<ext>` or lives under the
+/// `<uuid>/` subdirectory (one level of nesting for pages, two for page
+/// images). Any stray file is an error rather than silently uploaded.
+/// The cloud name of each file is its path relative to `dir`, `/`-joined.
+/// Returns files sorted by cloud name for deterministic doc-index hashes.
+pub fn collect_raw_dir(dir: &std::path::Path) -> Result<(String, Vec<CloudFile>)> {
+    let io_err = |path: &std::path::Path, source: std::io::Error| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+
+    let mut doc_uuid: Option<String> = None;
+    for entry in std::fs::read_dir(dir).map_err(|e| io_err(dir, e))? {
+        let entry = entry.map_err(|e| io_err(dir, e))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(stem) = name.strip_suffix(".metadata") {
+            if doc_uuid.is_some() {
+                return Err(Error::Other(format!(
+                    "{}: more than one .metadata file",
+                    dir.display()
+                )));
+            }
+            Uuid::parse_str(stem).map_err(|_| {
+                Error::Other(format!(
+                    "{}: '{name}' is not <uuid>.metadata",
+                    dir.display()
+                ))
+            })?;
+            doc_uuid = Some(stem.to_owned());
+        }
+    }
+    let doc_uuid = doc_uuid
+        .ok_or_else(|| Error::Other(format!("{}: no <uuid>.metadata file", dir.display())))?;
+
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in std::fs::read_dir(&current).map_err(|e| io_err(&current, e))? {
+            let entry = entry.map_err(|e| io_err(&current, e))?;
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|e| io_err(&path, e))?;
+            if file_type.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(dir)
+                .map_err(|e| Error::Other(format!("strip prefix: {e}")))?;
+            let cloud_name = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if cloud_name == ".DS_Store" || cloud_name.ends_with("/.DS_Store") {
+                continue;
+            }
+            let top_level_ok =
+                cloud_name.starts_with(&format!("{doc_uuid}.")) && !cloud_name.contains('/');
+            let nested_ok = cloud_name.starts_with(&format!("{doc_uuid}/"));
+            if !top_level_ok && !nested_ok {
+                return Err(Error::Other(format!(
+                    "{}: unexpected file '{cloud_name}' (not part of doc {doc_uuid})",
+                    dir.display()
+                )));
+            }
+            let bytes = std::fs::read(&path).map_err(|e| io_err(&path, e))?;
+            files.push(CloudFile { cloud_name, bytes });
+        }
+    }
+    files.sort_by(|a, b| a.cloud_name.cmp(&b.cloud_name));
+    Ok((doc_uuid, files))
 }
 
 /// Flatten a [`Bundle`] into the per-file list the cloud expects.
@@ -957,6 +1044,52 @@ fn crc32c_base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DOC: &str = "3f2b6c1e-8d4a-4b7e-9c11-2a5d0e6f7a81";
+
+    fn write(dir: &std::path::Path, rel: &str, bytes: &[u8]) {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn collect_raw_dir_reads_doc_layout_sorted() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), &format!("{DOC}.metadata"), b"{}");
+        write(tmp.path(), &format!("{DOC}.content"), b"{}");
+        write(tmp.path(), &format!("{DOC}/p2.rm"), b"rm2");
+        write(tmp.path(), &format!("{DOC}/p1.rm"), b"rm1");
+        write(tmp.path(), ".DS_Store", b"x");
+        let (id, files) = collect_raw_dir(tmp.path()).unwrap();
+        assert_eq!(id, DOC);
+        let names: Vec<_> = files.iter().map(|f| f.cloud_name.clone()).collect();
+        assert_eq!(
+            names,
+            vec![
+                format!("{DOC}.content"),
+                format!("{DOC}.metadata"),
+                format!("{DOC}/p1.rm"),
+                format!("{DOC}/p2.rm"),
+            ]
+        );
+        assert_eq!(files[2].bytes, b"rm1");
+    }
+
+    #[test]
+    fn collect_raw_dir_rejects_missing_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), &format!("{DOC}.content"), b"{}");
+        assert!(collect_raw_dir(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn collect_raw_dir_rejects_stray_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), &format!("{DOC}.metadata"), b"{}");
+        write(tmp.path(), "notes.txt", b"stray");
+        assert!(collect_raw_dir(tmp.path()).is_err());
+    }
 
     #[test]
     fn schema_round_trip() {

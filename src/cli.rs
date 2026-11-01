@@ -101,6 +101,14 @@ pub enum Command {
         parent: Option<String>,
     },
 
+    /// Upload a document directory already in the cloud's raw file layout
+    /// (`<uuid>.metadata`, `<uuid>.content`, `<uuid>/<page>.rm`, optional
+    /// `<uuid>.pdf`/`.epub`/`.pagedata`) as-is. Used to restore backups.
+    PushRaw {
+        /// Directory holding exactly one document's raw files.
+        dir: PathBuf,
+    },
+
     /// (hidden) Legacy upload path that builds an EPUB locally and asks
     /// the reMarkable cloud to convert it to a native notebook. Kept for
     /// fallback only — the default `push` produces the same result
@@ -280,6 +288,7 @@ async fn dispatch(command: Command) -> Result<()> {
             title,
             parent,
         } => handle_push_pdf(file, title, parent).await,
+        Command::PushRaw { dir } => handle_push_raw(dir).await,
         Command::ConnectPush {
             file,
             title,
@@ -463,6 +472,20 @@ async fn handle_push_pdf(
         .upload_pdf(&title, pdf_bytes, parent.as_deref())
         .await
         .context("upload pdf")?;
+    println!(
+        "{} doc {} (root gen {})",
+        "✓".green(),
+        result.doc_id,
+        result.new_generation
+    );
+    Ok(())
+}
+
+async fn handle_push_raw(dir: PathBuf) -> Result<()> {
+    let token = ensure_fresh_token().await?;
+    let client = crate::sync_v3::SyncClient::new(token).context("build sync client")?;
+    println!("Uploading raw document from {} ...", dir.display());
+    let result = client.upload_raw_dir(&dir).await.map_err(map_rr_err)?;
     println!(
         "{} doc {} (root gen {})",
         "✓".green(),
