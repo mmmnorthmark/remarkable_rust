@@ -172,6 +172,19 @@ pub enum Command {
         output: Option<PathBuf>,
     },
 
+    /// Move a document or folder into another folder.
+    ///
+    /// Rewrites the item's `.metadata` parent over the open sync/v3
+    /// protocol, the same edit the device makes; works on any account.
+    Mv {
+        /// Document or folder id (from `rr ls`).
+        doc_id: String,
+
+        /// Destination folder id (from `rr ls --folders`), or `root`.
+        #[arg(long, value_name = "FOLDER_UUID")]
+        to: String,
+    },
+
     /// Create a folder at root (or under --parent).
     Mkdir {
         name: String,
@@ -299,6 +312,7 @@ async fn dispatch(command: Command) -> Result<()> {
         } => handle_connect_push(file, title, folder, dir, format, background).await,
         Command::Ls { folders } => handle_ls(folders).await,
         Command::Pull { doc_id, output } => handle_pull(doc_id, output).await,
+        Command::Mv { doc_id, to } => handle_mv(doc_id, to).await,
         Command::Mkdir { name, parent } => handle_mkdir(name, parent).await,
         Command::Rm { id } => handle_rm(id).await,
         Command::Status => handle_status().await,
@@ -852,6 +866,45 @@ async fn handle_pull(doc_id: String, output: Option<PathBuf>) -> Result<()> {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "<page>.rm".into())
     );
+    Ok(())
+}
+
+async fn handle_mv(doc_id: String, to: String) -> Result<()> {
+    let token = ensure_fresh_token().await?;
+    let client = crate::sync_v3::SyncClient::new(token).context("build sync client")?;
+    let docs = client.list_documents().await.map_err(map_rr_err)?;
+    let item = docs
+        .iter()
+        .find(|d| d.id == doc_id && !d.deleted)
+        .with_context(|| format!("no document or folder with id {doc_id}"))?;
+    let new_parent = if to == "root" { String::new() } else { to.clone() };
+    if !new_parent.is_empty() {
+        let folder = docs
+            .iter()
+            .find(|d| d.id == new_parent && !d.deleted)
+            .with_context(|| format!("no destination folder with id {new_parent}"))?;
+        if !folder.is_folder() {
+            bail!("destination {new_parent} ('{}') is not a folder", folder.visible_name);
+        }
+        if folder.id == item.id {
+            bail!("cannot move {doc_id} into itself");
+        }
+    }
+    let old_parent = item.parent.clone().unwrap_or_default();
+    if old_parent == new_parent {
+        println!("{} '{}' is already in {}", "✓".green(), item.visible_name, to);
+        return Ok(());
+    }
+    tracing::info!(doc = %doc_id, from = %old_parent, to = %new_parent, "rr mv");
+    let generation = client
+        .move_document(&doc_id, &new_parent)
+        .await
+        .map_err(map_rr_err)?;
+    let shown = |p: &str| if p.is_empty() { "root".to_string() } else { p.to_string() };
+    println!("{} Moved '{}' ({})", "✓".green(), item.visible_name, doc_id);
+    println!("  from: {}", shown(&old_parent));
+    println!("  to:   {}", shown(&new_parent));
+    println!("  root generation: {generation}");
     Ok(())
 }
 

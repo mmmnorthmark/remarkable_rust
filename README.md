@@ -204,6 +204,7 @@ rr ls                    # list documents in the cloud
 rr ls --folders          # only show folders
 rr mkdir "Work/2026"     # create a folder
 rr rm <doc-uuid>         # delete by id
+rr mv <doc-uuid> --to <folder-uuid>   # move into a folder (`--to root` for the top level)
 ```
 
 All of these talk to the same sync v3 endpoints `push` uses, so they

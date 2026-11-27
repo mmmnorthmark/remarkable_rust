@@ -627,6 +627,87 @@ impl SyncClient {
         self.upload_files(&doc_uuid, &files).await
     }
 
+    /// Move a document or folder to a new parent folder by rewriting the
+    /// `parent` field of its `.metadata` blob — the same edit the device
+    /// makes when you move a file on-screen. Uses only the open sync/v3
+    /// protocol (the Connect-gated `PATCH /doc/v2/files` would 401 for
+    /// non-Connect accounts, see `handle_ls`).
+    ///
+    /// `new_parent` is a folder id, `""` for the root, or `"trash"`. The
+    /// caller is responsible for checking the folder exists. Every other
+    /// metadata field is preserved; `lastModified` is bumped so the device
+    /// treats the cloud copy as newer. Returns the new root generation.
+    pub async fn move_document(&self, doc_id: &str, new_parent: &str) -> Result<i64> {
+        const MAX_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_ATTEMPTS {
+            let root = self.load_root().await?;
+            let entry = root
+                .entries
+                .iter()
+                .find(|e| e.id == doc_id)
+                .ok_or_else(|| Error::InvalidResponse(format!("no document with id {doc_id}")))?;
+
+            let doc_index_body = self
+                .get_blob(&entry.hash, &format!("{doc_id}.docSchema"))
+                .await?;
+            let (doc_schema, doc_entries) = parse_index(&doc_index_body)?;
+            let meta_entry = doc_entries
+                .iter()
+                .find(|e| e.id.ends_with(".metadata"))
+                .ok_or_else(|| {
+                    Error::InvalidResponse(format!("doc {doc_id} has no .metadata entry"))
+                })?
+                .clone();
+            let meta_bytes = self.get_blob(&meta_entry.hash, &meta_entry.id).await?;
+            let now_ms = Utc::now().timestamp_millis().to_string();
+            let new_meta = set_metadata_parent(&meta_bytes, new_parent, &now_ms)?;
+
+            let new_meta_hash = sha256_hex(&new_meta);
+            self.put_blob(&new_meta_hash, &new_meta, &meta_entry.id)
+                .await?;
+            let new_doc_entries = replace_or_append(
+                doc_entries.clone(),
+                IndexEntry {
+                    hash: new_meta_hash,
+                    id: meta_entry.id.clone(),
+                    subfiles: meta_entry.subfiles,
+                    size: new_meta.len() as u64,
+                },
+            );
+
+            let doc_body = serialize_index(doc_schema, doc_id, &new_doc_entries, false);
+            let doc_index_hash = hash_index(doc_schema, &new_doc_entries, &doc_body)?;
+            self.put_blob(&doc_index_hash, &doc_body, &format!("{doc_id}.docSchema"))
+                .await?;
+
+            let total_size: u64 = new_doc_entries.iter().map(|e| e.size).sum();
+            let new_root_entries = replace_or_append(
+                root.entries.clone(),
+                IndexEntry {
+                    hash: doc_index_hash,
+                    id: doc_id.to_string(),
+                    subfiles: new_doc_entries.len() as u32,
+                    size: total_size,
+                },
+            );
+            let root_body = serialize_index(root.schema, ".", &new_root_entries, true);
+            let new_root_hash = hash_index(root.schema, &new_root_entries, &root_body)?;
+            self.put_blob(&new_root_hash, &root_body, "root.docSchema")
+                .await?;
+
+            match self.update_root(&new_root_hash, root.generation).await? {
+                UpdateRootOutcome::Updated { new_generation } => return Ok(new_generation),
+                UpdateRootOutcome::GenerationRace if attempt + 1 < MAX_ATTEMPTS => continue,
+                UpdateRootOutcome::GenerationRace => {
+                    return Err(Error::Other(
+                        "root generation race after 3 retries — try again".into(),
+                    ));
+                }
+            }
+        }
+        unreachable!()
+    }
+
     /// Shared upload path for [`upload_bundle`](Self::upload_bundle) and
     /// [`upload_pdf`](Self::upload_pdf): PUT every file blob, build the
     /// doc-index, and register it in the root index with retry-on-race.
@@ -919,6 +1000,20 @@ fn bundle_files(bundle: &Bundle) -> Vec<CloudFile> {
     out
 }
 
+/// Rewrite a `.metadata` blob's `parent` (and `lastModified`), keeping every
+/// other field exactly as the device wrote it.
+fn set_metadata_parent(meta_bytes: &[u8], new_parent: &str, now_ms: &str) -> Result<Vec<u8>> {
+    let mut meta: serde_json::Value = serde_json::from_slice(meta_bytes)
+        .map_err(|e| Error::InvalidResponse(format!("decode .metadata: {e}")))?;
+    let obj = meta
+        .as_object_mut()
+        .ok_or_else(|| Error::InvalidResponse(".metadata is not a JSON object".into()))?;
+    obj.insert("parent".into(), serde_json::Value::String(new_parent.to_string()));
+    obj.insert("lastModified".into(), serde_json::Value::String(now_ms.to_string()));
+    obj.insert("metadatamodified".into(), serde_json::Value::Bool(true));
+    serde_json::to_vec(&meta).map_err(|e| Error::Other(format!("serialize .metadata: {e}")))
+}
+
 /// Insert `entry` into `entries`, replacing any existing entry with the
 /// same `id`. Returns a new vector — callers want the original preserved.
 fn replace_or_append(mut entries: Vec<IndexEntry>, entry: IndexEntry) -> Vec<IndexEntry> {
@@ -1051,6 +1146,25 @@ mod tests {
         let path = dir.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn set_metadata_parent_changes_only_parent_and_timestamps() {
+        let before = br#"{"visibleName":"Daily review","type":"DocumentType","parent":"old-folder","pinned":true,"deleted":false,"lastModified":"1"}"#;
+        let after = set_metadata_parent(before, "new-folder", "1700000000000").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(v["parent"], "new-folder");
+        assert_eq!(v["lastModified"], "1700000000000");
+        assert_eq!(v["visibleName"], "Daily review");
+        assert_eq!(v["type"], "DocumentType");
+        assert_eq!(v["pinned"], true);
+        assert_eq!(v["deleted"], false);
+    }
+
+    #[test]
+    fn set_metadata_parent_rejects_non_object() {
+        assert!(set_metadata_parent(b"[]", "x", "1").is_err());
+        assert!(set_metadata_parent(b"not json", "x", "1").is_err());
     }
 
     #[test]
