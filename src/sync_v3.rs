@@ -245,6 +245,16 @@ impl SyncClient {
     /// (e.g. `rmc`, `pip install rmc`, `rmc -t pdf page.rm`) to turn these
     /// into something readable.
     pub async fn download_pages(&self, doc_id: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        Ok(self.download_pages_with_content(doc_id).await?.0)
+    }
+
+    /// Like [`download_pages`](Self::download_pages) but also returns the
+    /// raw `.content` blob (when present), which carries the page list and,
+    /// for PDF imports, each page's original PDF page (`redir`).
+    pub async fn download_pages_with_content(
+        &self,
+        doc_id: &str,
+    ) -> Result<(Vec<(String, Vec<u8>)>, Option<Vec<u8>>)> {
         let root = self.load_root().await?;
         let entry = root
             .entries
@@ -267,11 +277,15 @@ impl SyncClient {
             )));
         }
 
+        let mut content_raw: Option<Vec<u8>> = None;
         if let Some(content_entry) = doc_entries.iter().find(|e| e.id.ends_with(".content")) {
             if let Ok(content_bytes) = self.get_blob(&content_entry.hash, &content_entry.id).await {
-                if let Ok(content) = serde_json::from_slice::<ContentBlob>(&content_bytes) {
-                    sort_rm_ids_by_content_pages(&mut page_entries, &content.pages);
-                }
+                let pages: Vec<String> = content_page_list(&content_bytes)
+                    .into_iter()
+                    .map(|p| p.uuid)
+                    .collect();
+                sort_rm_ids_by_content_pages(&mut page_entries, &pages);
+                content_raw = Some(content_bytes);
             }
         }
 
@@ -280,7 +294,7 @@ impl SyncClient {
             let bytes = self.get_blob(&e.hash, &e.id).await?;
             out.push((e.id.clone(), bytes));
         }
-        Ok(out)
+        Ok((out, content_raw))
     }
 
     /// For one root entry: GET its `.docSchema` index, find the entry whose
@@ -845,12 +859,75 @@ struct DocMetaBlob {
     deleted: Option<bool>,
 }
 
-/// Minimal view of a `.content` blob — only `pages`, the reading-order list
-/// of page uuids, which `download_pages` uses to sort `.rm` files.
-#[derive(Debug, Deserialize)]
-struct ContentBlob {
-    #[serde(default)]
-    pages: Vec<String>,
+/// One live page from a `.content` blob, in reading order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentPage {
+    pub uuid: String,
+    /// 1-based position in the document as the device shows it.
+    pub position: usize,
+    /// 1-based page of the original PDF/EPUB this page shows, when the
+    /// document is an import and the page wasn't inserted on-device.
+    pub source_page: Option<usize>,
+}
+
+/// Read the page list from a `.content` blob. Handles both layouts:
+///
+/// * `formatVersion` 1: `pages: [uuid…]` plus `redirectionPageMap: [i…]`
+///   (`-1` = page inserted on-device).
+/// * `formatVersion` 2 (current firmware): `cPages.pages: [{id, idx,
+///   redir?, deleted?}…]`, ordered by the fractional index `idx.value`;
+///   entries carrying `deleted` are gone.
+///
+/// Returns an empty list when the blob is unparseable — callers fall back
+/// to doc-index order.
+pub fn content_page_list(content: &[u8]) -> Vec<ContentPage> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(content) else {
+        return Vec::new();
+    };
+    let to_source = |n: Option<i64>| n.filter(|n| *n >= 0).map(|n| n as usize + 1);
+
+    if let Some(cpages) = v.pointer("/cPages/pages").and_then(|p| p.as_array()) {
+        let mut live: Vec<(String, String, Option<usize>)> = cpages
+            .iter()
+            .filter(|p| p.get("deleted").is_none())
+            .filter_map(|p| {
+                let id = p.get("id")?.as_str()?.to_string();
+                let idx = p
+                    .pointer("/idx/value")
+                    .and_then(|i| i.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let redir = to_source(p.pointer("/redir/value").and_then(|r| r.as_i64()));
+                Some((idx, id, redir))
+            })
+            .collect();
+        live.sort_by(|a, b| a.0.cmp(&b.0));
+        return live
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, uuid, source_page))| ContentPage {
+                uuid,
+                position: i + 1,
+                source_page,
+            })
+            .collect();
+    }
+
+    let pages = v.get("pages").and_then(|p| p.as_array());
+    let redirs = v.get("redirectionPageMap").and_then(|p| p.as_array());
+    let Some(pages) = pages else {
+        return Vec::new();
+    };
+    pages
+        .iter()
+        .filter_map(|p| p.as_str())
+        .enumerate()
+        .map(|(i, uuid)| ContentPage {
+            uuid: uuid.to_string(),
+            position: i + 1,
+            source_page: to_source(redirs.and_then(|r| r.get(i)).and_then(|r| r.as_i64())),
+        })
+        .collect()
 }
 
 /// Sort `.rm` index entries into the reading order given by a `.content`
@@ -860,7 +937,8 @@ struct ContentBlob {
 /// ordering, and doc-index order is a safer fallback than a wrong sort.
 fn sort_rm_ids_by_content_pages(entries: &mut [&IndexEntry], pages: &[String]) {
     let rank = |id: &str| -> Option<usize> {
-        let uuid = id.strip_suffix(".rm")?;
+        let file = id.rsplit('/').next().unwrap_or(id);
+        let uuid = file.strip_suffix(".rm")?;
         pages.iter().position(|p| p == uuid)
     };
     if entries.iter().all(|e| rank(&e.id).is_some()) {
@@ -1268,6 +1346,49 @@ mod tests {
             entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
             vec!["b.rm", "a.rm"]
         );
+    }
+
+    #[test]
+    fn sorts_doc_prefixed_page_ids() {
+        // Cloud doc-index ids are "<doc>/<page>.rm", not bare "<page>.rm".
+        let page_b = rm_entry("doc/b");
+        let page_a = rm_entry("doc/a");
+        let mut entries = vec![&page_b, &page_a];
+        let pages = vec!["a".to_string(), "b".to_string()];
+        sort_rm_ids_by_content_pages(&mut entries, &pages);
+        assert_eq!(
+            entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["doc/a.rm", "doc/b.rm"]
+        );
+    }
+
+    #[test]
+    fn content_page_list_reads_cpages_with_redir_and_deletes() {
+        let content = br#"{"formatVersion":2,"cPages":{"pages":[
+            {"id":"p3","idx":{"value":"bc"},"redir":{"value":2}},
+            {"id":"p1","idx":{"value":"ba"},"redir":{"value":0}},
+            {"id":"gone","idx":{"value":"bb"},"redir":{"value":1},"deleted":{"value":1}},
+            {"id":"ins","idx":{"value":"bd"}}
+        ]}}"#;
+        let pages = content_page_list(content);
+        assert_eq!(
+            pages,
+            vec![
+                ContentPage { uuid: "p1".into(), position: 1, source_page: Some(1) },
+                ContentPage { uuid: "p3".into(), position: 2, source_page: Some(3) },
+                ContentPage { uuid: "ins".into(), position: 3, source_page: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn content_page_list_reads_v1_pages_and_redirection_map() {
+        let content = br#"{"pages":["a","b","c"],"redirectionPageMap":[0,-1,1]}"#;
+        let pages = content_page_list(content);
+        assert_eq!(pages[0].source_page, Some(1));
+        assert_eq!(pages[1].source_page, None);
+        assert_eq!(pages[2], ContentPage { uuid: "c".into(), position: 3, source_page: Some(2) });
+        assert!(content_page_list(b"nope").is_empty());
     }
 
     #[test]

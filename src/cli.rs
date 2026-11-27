@@ -160,6 +160,9 @@ pub enum Command {
     /// case this returns nothing for, not PDF/EPUB imports categorically
     /// (confirmed 2026-07-27 against a real annotated push-pdf document,
     /// correcting an earlier assumption based only on an unannotated one).
+    /// Files are named `page-NN-<uuid>.rm`, NN being the page's real
+    /// position in the document, and `pages.json` maps each to its
+    /// original PDF page. Only annotated pages have a file.
     /// `rr` never decodes stroke data itself; pipe the output through an
     /// external renderer, e.g. `pip install rmc && rmc -t pdf <page>.rm`.
     Pull {
@@ -840,20 +843,50 @@ async fn handle_pull(doc_id: String, output: Option<PathBuf>) -> Result<()> {
     let token = ensure_fresh_token().await?;
     let client = crate::sync_v3::SyncClient::new(token).context("build sync client")?;
     println!("Fetching pages for doc {doc_id}...");
-    let pages = client.download_pages(&doc_id).await.map_err(map_rr_err)?;
+    let (pages, content) = client
+        .download_pages_with_content(&doc_id)
+        .await
+        .map_err(map_rr_err)?;
+    let content_pages = content
+        .as_deref()
+        .map(crate::sync_v3::content_page_list)
+        .unwrap_or_default();
 
+    // Name each file `page-NN-<uuid>.rm` where NN is the page's real
+    // 1-based position in the document (from `.content`), so a PDF whose
+    // pages 2 and 5 are annotated yields page-02 and page-05, not 01 and
+    // 02. Falls back to download order when `.content` doesn't list the
+    // page. `pages.json` records position and the original PDF page.
     let mut written = Vec::with_capacity(pages.len());
+    let mut manifest = Vec::with_capacity(pages.len());
     for (idx, (cloud_name, bytes)) in pages.iter().enumerate() {
-        // cloud_name is `<doc_id>/<page_uuid>.rm` -- keep just the page's
-        // own filename on disk, not the doc-id-prefixed path. Prefix with
-        // a 1-based reading-order index (download_pages sorts by the
-        // doc's .content page list when it can) so the on-disk order is
-        // visible without re-deriving it.
         let file_name = cloud_name.rsplit('/').next().unwrap_or(cloud_name.as_str());
-        let path = out_dir.join(format!("page-{:02}-{file_name}", idx + 1));
+        let uuid = file_name.strip_suffix(".rm").unwrap_or(file_name);
+        let known = content_pages.iter().find(|p| p.uuid == uuid);
+        let position = known.map(|p| p.position).unwrap_or(idx + 1);
+        let path = out_dir.join(format!("page-{position:02}-{file_name}"));
         std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
+        manifest.push(serde_json::json!({
+            "file": path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            "page_uuid": uuid,
+            "position": position,
+            "position_known": known.is_some(),
+            "source_page": known.and_then(|p| p.source_page),
+        }));
         written.push(path);
     }
+    if let Some(raw) = &content {
+        let path = out_dir.join(format!("{doc_id}.content"));
+        std::fs::write(&path, raw).with_context(|| format!("write {}", path.display()))?;
+    }
+    let manifest_doc = serde_json::json!({
+        "doc_id": doc_id,
+        "page_count": content_pages.len(),
+        "pages": manifest,
+    });
+    let manifest_path = out_dir.join("pages.json");
+    std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest_doc)?)
+        .with_context(|| format!("write {}", manifest_path.display()))?;
 
     println!("{} Downloaded {} page(s):", "✓".green(), written.len());
     for p in &written {
