@@ -162,7 +162,11 @@ pub enum Command {
     /// correcting an earlier assumption based only on an unannotated one).
     /// Files are named `page-NN-<uuid>.rm`, NN being the page's real
     /// position in the document, and `pages.json` maps each to its
-    /// original PDF page. Only annotated pages have a file.
+    /// original PDF page. Only annotated pages have a file. A page the
+    /// doc's `.content` doesn't list is written as
+    /// `page-unknown-<uuid>.rm` (position null) with a warning: its
+    /// position can't be known, and guessing one would collide with or
+    /// overwrite a real page.
     /// `rr` never decodes stroke data itself; pipe the output through an
     /// external renderer, e.g. `pip install rmc && rmc -t pdf <page>.rm`.
     Pull {
@@ -855,22 +859,33 @@ async fn handle_pull(doc_id: String, output: Option<PathBuf>) -> Result<()> {
     // Name each file `page-NN-<uuid>.rm` where NN is the page's real
     // 1-based position in the document (from `.content`), so a PDF whose
     // pages 2 and 5 are annotated yields page-02 and page-05, not 01 and
-    // 02. Falls back to download order when `.content` doesn't list the
-    // page. `pages.json` records position and the original PDF page.
+    // 02. A page `.content` doesn't list (seen 27 Nov 2026: the cloud
+    // `.content` was a stale v1 list without the page's uuid) gets
+    // `page-unknown-<uuid>.rm` and `position: null`. The old fallback,
+    // download order, named it page-01 next to the real page 1, and
+    // downstream tools composited it over page 1. `pages.json` records
+    // position and the original PDF page.
     let mut written = Vec::with_capacity(pages.len());
     let mut manifest = Vec::with_capacity(pages.len());
+    let mut unknown = 0usize;
     for (idx, (cloud_name, bytes)) in pages.iter().enumerate() {
         let file_name = cloud_name.rsplit('/').next().unwrap_or(cloud_name.as_str());
         let uuid = file_name.strip_suffix(".rm").unwrap_or(file_name);
         let known = content_pages.iter().find(|p| p.uuid == uuid);
-        let position = known.map(|p| p.position).unwrap_or(idx + 1);
-        let path = out_dir.join(format!("page-{position:02}-{file_name}"));
+        let path = match known {
+            Some(p) => out_dir.join(format!("page-{:02}-{file_name}", p.position)),
+            None => {
+                unknown += 1;
+                out_dir.join(format!("page-unknown-{file_name}"))
+            }
+        };
         std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
         manifest.push(serde_json::json!({
             "file": path.file_name().map(|n| n.to_string_lossy().into_owned()),
             "page_uuid": uuid,
-            "position": position,
+            "position": known.map(|p| p.position),
             "position_known": known.is_some(),
+            "download_order": idx + 1,
             "source_page": known.and_then(|p| p.source_page),
         }));
         written.push(path);
@@ -891,6 +906,12 @@ async fn handle_pull(doc_id: String, output: Option<PathBuf>) -> Result<()> {
     println!("{} Downloaded {} page(s):", "✓".green(), written.len());
     for p in &written {
         println!("  {}", p.display());
+    }
+    if unknown > 0 {
+        println!(
+            "{} {unknown} page(s) aren't listed in the document's .content, so their position is unknown (named page-unknown-*.rm).",
+            "warning:".yellow()
+        );
     }
     println!(
         "\nRender with e.g.: pip install rmc && rmc -t pdf {}",
