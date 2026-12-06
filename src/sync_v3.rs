@@ -637,30 +637,8 @@ impl SyncClient {
     /// misleading "token expired" (6 Dec 2026).
     pub async fn create_folder(&self, name: &str, parent: Option<&str>) -> Result<UploadResult> {
         let folder_uuid = Uuid::new_v4().to_string();
-        let now_ms = Utc::now().timestamp_millis().to_string();
-        let metadata = serde_json::json!({
-            "type": "CollectionType",
-            "visibleName": name,
-            "parent": parent.unwrap_or(""),
-            "deleted": false,
-            "metadatamodified": false,
-            "modified": false,
-            "pinned": false,
-            "synced": false,
-            "version": 1,
-            "lastModified": now_ms,
-        });
-        let files = vec![
-            CloudFile {
-                cloud_name: format!("{folder_uuid}.metadata"),
-                bytes: serde_json::to_vec(&metadata)
-                    .map_err(|e| Error::Other(format!("serialize .metadata: {e}")))?,
-            },
-            CloudFile {
-                cloud_name: format!("{folder_uuid}.content"),
-                bytes: br#"{"tags":[]}"#.to_vec(),
-            },
-        ];
+        let now_ms = Utc::now().timestamp_millis();
+        let files = folder_files(&folder_uuid, name, parent, now_ms)?;
         self.upload_files(&folder_uuid, &files).await
     }
 
@@ -989,6 +967,40 @@ pub struct UploadResult {
     pub new_generation: i64,
 }
 
+/// Build the `.metadata` + `.content` pair for a new folder. Pure, so the
+/// on-cloud shape can be tested without a network. `parent: None` means the
+/// root, which the cloud spells as an empty string.
+pub fn folder_files(
+    folder_uuid: &str,
+    name: &str,
+    parent: Option<&str>,
+    now_ms: i64,
+) -> Result<Vec<CloudFile>> {
+    let metadata = serde_json::json!({
+        "type": "CollectionType",
+        "visibleName": name,
+        "parent": parent.unwrap_or(""),
+        "deleted": false,
+        "metadatamodified": false,
+        "modified": false,
+        "pinned": false,
+        "synced": false,
+        "version": 1,
+        "lastModified": now_ms.to_string(),
+    });
+    Ok(vec![
+        CloudFile {
+            cloud_name: format!("{folder_uuid}.metadata"),
+            bytes: serde_json::to_vec(&metadata)
+                .map_err(|e| Error::Other(format!("serialize .metadata: {e}")))?,
+        },
+        CloudFile {
+            cloud_name: format!("{folder_uuid}.content"),
+            bytes: br#"{"tags":[]}"#.to_vec(),
+        },
+    ])
+}
+
 /// One file the cloud needs: bytes plus the friendly filename the server
 /// stamps the blob with via `rm-filename` and the doc index references it
 /// by.
@@ -1120,8 +1132,14 @@ fn set_metadata_parent(meta_bytes: &[u8], new_parent: &str, now_ms: &str) -> Res
     let obj = meta
         .as_object_mut()
         .ok_or_else(|| Error::InvalidResponse(".metadata is not a JSON object".into()))?;
-    obj.insert("parent".into(), serde_json::Value::String(new_parent.to_string()));
-    obj.insert("lastModified".into(), serde_json::Value::String(now_ms.to_string()));
+    obj.insert(
+        "parent".into(),
+        serde_json::Value::String(new_parent.to_string()),
+    );
+    obj.insert(
+        "lastModified".into(),
+        serde_json::Value::String(now_ms.to_string()),
+    );
     obj.insert("metadatamodified".into(), serde_json::Value::Bool(true));
     serde_json::to_vec(&meta).map_err(|e| Error::Other(format!("serialize .metadata: {e}")))
 }
@@ -1258,6 +1276,25 @@ mod tests {
         let path = dir.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn folder_files_root_and_parent() {
+        let root = folder_files(DOC, "Inbox", None, 42).unwrap();
+        assert_eq!(root.len(), 2);
+        assert_eq!(root[0].cloud_name, format!("{DOC}.metadata"));
+        assert_eq!(root[1].cloud_name, format!("{DOC}.content"));
+        assert_eq!(root[1].bytes, br#"{"tags":[]}"#);
+        let meta: serde_json::Value = serde_json::from_slice(&root[0].bytes).unwrap();
+        assert_eq!(meta["type"], "CollectionType");
+        assert_eq!(meta["visibleName"], "Inbox");
+        assert_eq!(meta["parent"], "");
+        assert_eq!(meta["deleted"], false);
+        assert_eq!(meta["lastModified"], "42");
+
+        let nested = folder_files(DOC, "Sub", Some("parent-uuid"), 42).unwrap();
+        let meta: serde_json::Value = serde_json::from_slice(&nested[0].bytes).unwrap();
+        assert_eq!(meta["parent"], "parent-uuid");
     }
 
     #[test]
@@ -1408,9 +1445,21 @@ mod tests {
         assert_eq!(
             pages,
             vec![
-                ContentPage { uuid: "p1".into(), position: 1, source_page: Some(1) },
-                ContentPage { uuid: "p3".into(), position: 2, source_page: Some(3) },
-                ContentPage { uuid: "ins".into(), position: 3, source_page: None },
+                ContentPage {
+                    uuid: "p1".into(),
+                    position: 1,
+                    source_page: Some(1)
+                },
+                ContentPage {
+                    uuid: "p3".into(),
+                    position: 2,
+                    source_page: Some(3)
+                },
+                ContentPage {
+                    uuid: "ins".into(),
+                    position: 3,
+                    source_page: None
+                },
             ]
         );
     }
@@ -1421,7 +1470,14 @@ mod tests {
         let pages = content_page_list(content);
         assert_eq!(pages[0].source_page, Some(1));
         assert_eq!(pages[1].source_page, None);
-        assert_eq!(pages[2], ContentPage { uuid: "c".into(), position: 3, source_page: Some(2) });
+        assert_eq!(
+            pages[2],
+            ContentPage {
+                uuid: "c".into(),
+                position: 3,
+                source_page: Some(2)
+            }
+        );
         assert!(content_page_list(b"nope").is_empty());
     }
 
