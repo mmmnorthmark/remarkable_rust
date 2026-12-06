@@ -963,15 +963,24 @@ async fn handle_mv(doc_id: String, to: String) -> Result<()> {
 }
 
 async fn handle_mkdir(name: String, parent: Option<String>) -> Result<()> {
-    let (_cfg, client) = cloud_client().await?;
-    let item = client
+    let token = ensure_fresh_token().await?;
+    let client = crate::sync_v3::SyncClient::new(token).context("build sync client")?;
+    if let Some(p) = parent.as_deref() {
+        let docs = client.list_documents().await.map_err(map_rr_err)?;
+        let folder = docs
+            .iter()
+            .find(|d| d.id == p && !d.deleted)
+            .with_context(|| format!("no parent folder with id {p}"))?;
+        if !folder.is_folder() {
+            bail!("parent {p} ('{}') is not a folder", folder.visible_name);
+        }
+    }
+    let result = client
         .create_folder(&name, parent.as_deref())
         .await
         .map_err(map_rr_err)?;
     println!("{} Folder '{}' created.", "✓".green(), name);
-    if !item.id.is_empty() {
-        println!("  ID: {}", item.id);
-    }
+    println!("  ID: {}", result.doc_id);
     Ok(())
 }
 

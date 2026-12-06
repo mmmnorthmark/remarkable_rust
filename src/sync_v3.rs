@@ -630,6 +630,40 @@ impl SyncClient {
         self.upload_files(&doc_uuid, &files).await
     }
 
+    /// Create a folder via the open sync/v3 protocol: a `CollectionType`
+    /// `.metadata` plus a `{"tags":[]}` `.content`, the same pair the device
+    /// writes and `upload_raw_dir` restores. Replaces the legacy
+    /// `/doc/v2` path, which 401s for non-Connect accounts and surfaced as a
+    /// misleading "token expired" (6 Dec 2026).
+    pub async fn create_folder(&self, name: &str, parent: Option<&str>) -> Result<UploadResult> {
+        let folder_uuid = Uuid::new_v4().to_string();
+        let now_ms = Utc::now().timestamp_millis().to_string();
+        let metadata = serde_json::json!({
+            "type": "CollectionType",
+            "visibleName": name,
+            "parent": parent.unwrap_or(""),
+            "deleted": false,
+            "metadatamodified": false,
+            "modified": false,
+            "pinned": false,
+            "synced": false,
+            "version": 1,
+            "lastModified": now_ms,
+        });
+        let files = vec![
+            CloudFile {
+                cloud_name: format!("{folder_uuid}.metadata"),
+                bytes: serde_json::to_vec(&metadata)
+                    .map_err(|e| Error::Other(format!("serialize .metadata: {e}")))?,
+            },
+            CloudFile {
+                cloud_name: format!("{folder_uuid}.content"),
+                bytes: br#"{"tags":[]}"#.to_vec(),
+            },
+        ];
+        self.upload_files(&folder_uuid, &files).await
+    }
+
     /// Upload a document already laid out in the cloud's raw file shape —
     /// `<doc>.metadata`, `<doc>.content`, optional `<doc>.pagedata` /
     /// `<doc>.pdf` / `<doc>.epub`, and `<doc>/<page>.rm` pages — exactly as
