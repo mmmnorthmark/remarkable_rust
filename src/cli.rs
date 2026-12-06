@@ -933,14 +933,21 @@ async fn handle_mv(doc_id: String, to: String) -> Result<()> {
         .with_context(|| format!("no document or folder with id {doc_id}"))?;
     // "trash" is the cloud's own trash parent (see SyncClient::move_document):
     // the reversible alternative to `rr rm`.
-    let new_parent = if to == "root" { String::new() } else { to.clone() };
+    let new_parent = if to == "root" {
+        String::new()
+    } else {
+        to.clone()
+    };
     if !new_parent.is_empty() && new_parent != "trash" {
         let folder = docs
             .iter()
             .find(|d| d.id == new_parent && !d.deleted)
             .with_context(|| format!("no destination folder with id {new_parent}"))?;
         if !folder.is_folder() {
-            bail!("destination {new_parent} ('{}') is not a folder", folder.visible_name);
+            bail!(
+                "destination {new_parent} ('{}') is not a folder",
+                folder.visible_name
+            );
         }
         if folder.id == item.id {
             bail!("cannot move {doc_id} into itself");
@@ -948,7 +955,12 @@ async fn handle_mv(doc_id: String, to: String) -> Result<()> {
     }
     let old_parent = item.parent.clone().unwrap_or_default();
     if old_parent == new_parent {
-        println!("{} '{}' is already in {}", "✓".green(), item.visible_name, to);
+        println!(
+            "{} '{}' is already in {}",
+            "✓".green(),
+            item.visible_name,
+            to
+        );
         return Ok(());
     }
     tracing::info!(doc = %doc_id, from = %old_parent, to = %new_parent, "rr mv");
@@ -956,7 +968,13 @@ async fn handle_mv(doc_id: String, to: String) -> Result<()> {
         .move_document(&doc_id, &new_parent)
         .await
         .map_err(map_rr_err)?;
-    let shown = |p: &str| if p.is_empty() { "root".to_string() } else { p.to_string() };
+    let shown = |p: &str| {
+        if p.is_empty() {
+            "root".to_string()
+        } else {
+            p.to_string()
+        }
+    };
     println!("{} Moved '{}' ({})", "✓".green(), item.visible_name, doc_id);
     println!("  from: {}", shown(&old_parent));
     println!("  to:   {}", shown(&new_parent));
