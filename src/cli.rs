@@ -931,8 +931,10 @@ async fn handle_mv(doc_id: String, to: String) -> Result<()> {
         .iter()
         .find(|d| d.id == doc_id && !d.deleted)
         .with_context(|| format!("no document or folder with id {doc_id}"))?;
+    // "trash" is the cloud's own trash parent (see SyncClient::move_document):
+    // the reversible alternative to `rr rm`.
     let new_parent = if to == "root" { String::new() } else { to.clone() };
-    if !new_parent.is_empty() {
+    if !new_parent.is_empty() && new_parent != "trash" {
         let folder = docs
             .iter()
             .find(|d| d.id == new_parent && !d.deleted)
