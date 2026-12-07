@@ -297,6 +297,41 @@ impl SyncClient {
         Ok((out, content_raw))
     }
 
+    /// Fetch a document's *original imported source file(s)* — the raw
+    /// `.pdf` or `.epub` blob the document was created from, exactly as
+    /// uploaded, independent of whether it has ever been annotated. This is
+    /// the counterpart to [`download_pages`]: that returns the `.rm`
+    /// annotation/ink layers, this returns the underlying document those
+    /// layers sit on top of. Native notebooks (created by `rr push`) have no
+    /// source file and yield an empty vec — the caller distinguishes an
+    /// import from a native notebook by whether anything comes back.
+    ///
+    /// Returns `(cloud_name, bytes)` pairs, e.g. `("<uuid>.pdf", <bytes>)`.
+    /// The name's extension is the authoritative source-format hint.
+    pub async fn download_source_files(&self, doc_id: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        let root = self.load_root().await?;
+        let entry = root
+            .entries
+            .iter()
+            .find(|e| e.id == doc_id)
+            .ok_or_else(|| Error::InvalidResponse(format!("no document with id {doc_id}")))?;
+
+        let doc_index_body = self
+            .get_blob(&entry.hash, &format!("{doc_id}.docSchema"))
+            .await?;
+        let (_schema, doc_entries) = parse_index(&doc_index_body)?;
+
+        let mut out = Vec::new();
+        for e in doc_entries
+            .iter()
+            .filter(|e| e.id.ends_with(".pdf") || e.id.ends_with(".epub"))
+        {
+            let bytes = self.get_blob(&e.hash, &e.id).await?;
+            out.push((e.id.clone(), bytes));
+        }
+        Ok(out)
+    }
+
     /// For one root entry: GET its `.docSchema` index, find the entry whose
     /// `id` ends in `.metadata`, GET that blob, parse out visible name,
     /// type, and parent.
